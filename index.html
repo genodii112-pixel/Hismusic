@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Мой плеер</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0f0f0f">
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0f0f0f;color:#eee;font:16px system-ui,sans-serif;padding:12px 12px 220px}
@@ -225,6 +227,7 @@ if('mediaSession' in navigator){
   m.setActionHandler('previoustrack',()=>step(-1)); m.setActionHandler('nexttrack',()=>step(1));
 }
 
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 (async()=>{
   db=await openDB();
   if(db) try{tracks=await req(store('tracks').getAll());lists=await req(store('kv').get('lists'))||{}}catch(e){}
