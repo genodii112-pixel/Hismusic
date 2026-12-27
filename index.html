@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Мой плеер</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0f0f0f;color:#eee;font:16px system-ui,sans-serif;padding:12px 12px 220px}
+h1{font-size:22px;margin:4px 0 12px}
+button,input,select{font:inherit;color:#eee;background:#272727;border:0;border-radius:18px;padding:9px 14px}
+button{cursor:pointer}
+.on{background:#f03;color:#fff}
+input[type=search]{width:100%;margin:10px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.t{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid #222}
+.t img,.ph{width:46px;height:46px;border-radius:6px;background:#333;display:grid;place-items:center;flex:none}
+.n{flex:1;min-width:0;cursor:pointer}
+.n div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+small{color:#999}
+.cur .n div:first-child{color:#f35}
+#bar{position:fixed;left:0;right:0;bottom:0;background:#181818;padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
+#bar .row{justify-content:center;margin-top:6px}
+#seek{width:100%;padding:0}
+#title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+a{color:#6af}
+</style>
+</head>
+<body>
+<h1>🎵 Мой плеер</h1>
+<div class="row">
+  <button id="add" class="on">+ Добавить файлы</button>
+  <input id="file" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav,.flac" multiple hidden>
+  <select id="list"></select>
+  <button id="newList">+ Плейлист</button>
+  <button id="delList">Удалить плейлист</button>
+</div>
+<input id="q" type="search" placeholder="Поиск треков и исполнителей">
+<div class="row">
+  <button id="online">Искать онлайн</button>
+  <button id="ytm">Искать в YouTube Music</button>
+</div>
+<div id="msg"></div>
+<div id="tracks"></div>
+
+<div id="bar">
+  <div id="title">Ничего не играет</div>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <small id="time"></small>
+  <div class="row">
+    <button id="prev">⏮</button><button id="play">▶</button><button id="next">⏭</button>
+    <button id="loop">🔁 ∞</button><button data-h="1">1 час</button><button data-h="10">10 часов</button>
+  </div>
+</div>
+<audio id="au"></audio>
+
+<script>
+const $=id=>document.getElementById(id), au=$('au');
+const API='https://discoveryprovider.audius.co/v1/tracks/', APP='MyPlayer';
+let tracks=[], lists={}, view='all', found=null, queue=[], cur=null, url=null;
+let loop=false, limit=0, played=0, last=0, db=null;
+
+// хранилище: если IndexedDB недоступна, всё живёт до закрытия вкладки
+const openDB=()=>new Promise(res=>{
+  try{const r=indexedDB.open('player',1);
+    r.onupgradeneeded=()=>{r.result.createObjectStore('tracks',{keyPath:'id'});r.result.createObjectStore('kv')};
+    r.onsuccess=()=>res(r.result); r.onerror=()=>res(null);
+  }catch(e){res(null)}
+});
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=(n,m='readonly')=>db.transaction(n,m).objectStore(n);
+async function saveTrack(t){ if(db) try{await req(store('tracks','readwrite').put(t))}catch(e){say('Не хватило места, трек не сохранится после закрытия')} }
+function saveLists(){ if(db) store('kv','readwrite').put(lists,'lists') }
+const say=s=>$('msg').textContent=s;
+
+function el(tag,props={},...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+
+function shown(){
+  if(found) return found;
+  const q=$('q').value.trim().toLowerCase();
+  const base=view==='all'?tracks:(lists[view]||[]).map(id=>tracks.find(t=>t.id===id)).filter(Boolean);
+  return base.filter(t=>(t.name+' '+(t.artist||'')).toLowerCase().includes(q));
+}
+
+function render(){
+  const s=$('list'); s.replaceChildren(new Option('Все треки','all'),...Object.keys(lists).map(n=>new Option(n,n)));
+  s.value=view;
+  const items=shown();
+  $('tracks').replaceChildren(...items.map(t=>{
+    const pic=t.art?el('img',{src:t.art,alt:''}):el('div',{className:'ph'},'♪');
+    const name=el('div',{className:'n',onclick:()=>{queue=items.slice();play(t)}},
+      el('div',{},t.name),el('small',{},t.artist||(t.blob?'Мой файл':'Audius')));
+    const row=el('div',{className:'t'+(cur&&cur.id===t.id?' cur':'')},pic,name,
+      el('button',{title:'В плейлист',onclick:()=>addTo(t)},'＋'));
+    if(t.blob&&/mpeg|mp3/i.test(t.blob.type+t.file)) row.append(el('button',{title:'Скачать длинную версию',onclick:()=>exportLong(t)},'⬇'));
+    if(!found) row.append(el('button',{title:'Убрать',onclick:()=>remove(t)},'✕'));
+    return row;
+  }));
+  if(!items.length) $('tracks').textContent=found?'Ничего не найдено':'Пока пусто. Добавьте музыку или найдите онлайн.';
+}
+
+async function play(t){
+  cur=t; played=0; last=0;
+  if(url) URL.revokeObjectURL(url);
+  url=t.blob?URL.createObjectURL(t.blob):null;
+  au.src=url||API+t.remote+'/stream?app_name='+APP;
+  au.loop=loop||limit>0;
+  $('title').textContent=t.name+(t.artist?' — '+t.artist:'');
+  if('mediaSession' in navigator) navigator.mediaSession.metadata=new MediaMetadata({title:t.name,artist:t.artist||''});
+  render();
+  try{await au.play()}catch(e){say('Не удалось воспроизвести этот трек')}
+}
+function step(d){
+  if(!queue.length) queue=shown().slice();
+  if(!queue.length) return;
+  const i=queue.findIndex(t=>cur&&t.id===cur.id);
+  play(queue[(i+d+queue.length)%queue.length]);
+}
+function toggle(){ if(!cur) return step(1); au.paused?au.play():au.pause() }
+
+const fmt=s=>{s=Math.floor(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+':':'')+String(m).padStart(h?2:1,'0')+':'+String(s%60).padStart(2,'0')};
+
+au.ontimeupdate=()=>{
+  const t=au.currentTime, d=au.duration;
+  if(!au.seeking) played+=t>=last?t-last:t; // t<last значит начался новый круг
+  last=t;
+  if(d) $('seek').value=t/d*1000;
+  $('time').textContent=fmt(t)+' / '+fmt(d)+(limit?' · сыграно '+fmt(played)+' из '+fmt(limit):'');
+  if(limit&&played>=limit){au.pause();played=0;say('Время вышло, музыка остановлена')}
+};
+au.onseeked=()=>last=au.currentTime;
+au.onplay=()=>$('play').textContent='⏸';
+au.onpause=()=>$('play').textContent='▶';
+au.onended=()=>step(1);
+$('seek').oninput=e=>{if(au.duration) au.currentTime=e.target.value/1000*au.duration};
+
+function modes(){
+  au.loop=loop||limit>0;
+  $('loop').classList.toggle('on',loop);
+  document.querySelectorAll('[data-h]').forEach(b=>b.classList.toggle('on',limit===b.dataset.h*3600));
+}
+$('loop').onclick=()=>{loop=!loop;limit=0;modes()};
+document.querySelectorAll('[data-h]').forEach(b=>b.onclick=()=>{
+  const v=b.dataset.h*3600; limit=limit===v?0:v; loop=false; played=0; modes();
+});
+
+async function addTo(t){
+  let n=view!=='all'&&!found?'':Object.keys(lists)[0];
+  n=prompt('В какой плейлист? Есть: '+(Object.keys(lists).join(', ')||'пока нет'),n||'Избранное');
+  if(!n||n==='all') return;
+  if(!tracks.some(x=>x.id===t.id)){tracks.push(t);await saveTrack(t)}
+  lists[n]=Object.hasOwn(lists,n)?lists[n]:[];
+  if(!lists[n].includes(t.id)) lists[n].push(t.id);
+  saveLists(); say('Добавлено в «'+n+'»'); render();
+}
+function remove(t){
+  if(view!=='all'){lists[view]=lists[view].filter(i=>i!==t.id)}
+  else{
+    if(!confirm('Удалить «'+t.name+'» из плеера?')) return;
+    tracks=tracks.filter(x=>x.id!==t.id);
+    for(const n in lists) lists[n]=lists[n].filter(i=>i!==t.id);
+    if(db) store('tracks','readwrite').delete(t.id);
+  }
+  queue=queue.filter(x=>x.id!==t.id); saveLists(); render();
+}
+
+// MP3 можно склеить без перекодирования: убираем теги и повторяем аудиокадры
+async function mp3Body(blob){
+  const b=new Uint8Array(await blob.arrayBuffer()); let s=0,e=b.length;
+  const tag=(p,w)=>[...w].every((c,i)=>b[p+i]===c.charCodeAt(0));
+  if(tag(0,'ID3')) s=10+((b[6]<<21)|(b[7]<<14)|(b[8]<<7)|b[9])+((b[5]&16)?10:0);
+  if(e>128&&tag(e-128,'TAG')) e-=128;
+  while(s<e-4&&!(b[s]===255&&(b[s+1]&224)===224)) s++;
+  // служебный кадр Xing/Info хранит длину оригинала, его надо выкинуть
+  const v1=((b[s+1]>>3)&3)===3;
+  const br=(v1?[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320]:[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160])[b[s+2]>>4];
+  const sr=[44100,48000,32000][(b[s+2]>>2)&3]/(v1?1:((b[s+1]>>3)&3)===2?2:4);
+  for(let p=s+4;p<s+44;p++) if(tag(p,'Xing')||tag(p,'Info')){s+=Math.floor((v1?144:72)*br*1000/sr)+((b[s+2]>>1)&1);break}
+  return blob.slice(s,e);
+}
+const duration=blob=>new Promise((ok,no)=>{const a=new Audio(),u=URL.createObjectURL(blob);
+  a.onloadedmetadata=()=>{URL.revokeObjectURL(u);ok(a.duration)};a.onerror=no;a.src=u});
+async function exportLong(t){
+  const h=prompt('Сколько часов: 1 или 10?','1'); if(h!=='1'&&h!=='10') return;
+  try{
+    const d=await duration(t.blob); if(!isFinite(d)||d<1) throw 0;
+    const body=await mp3Body(t.blob), n=Math.ceil(h*3600/d), mb=Math.round(body.size*n/1048576);
+    if(!confirm('Файл будет около '+mb+' МБ. Создать?')) return;
+    const a=el('a',{href:URL.createObjectURL(new Blob(Array(n).fill(body),{type:'audio/mpeg'})),download:t.name+' '+h+'h.mp3'});
+    document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),600000);
+  }catch(e){say('Не получилось сделать длинную версию из этого файла')}
+}
+
+async function searchOnline(){
+  const q=$('q').value.trim(); if(!q) return say('Напишите название в поиске');
+  say('Ищу…');
+  try{
+    const r=await fetch(API+'search?app_name='+APP+'&query='+encodeURIComponent(q));
+    if(!r.ok) throw 0;
+    found=((await r.json()).data||[]).map(x=>({id:'a-'+x.id,remote:x.id,name:x.title,artist:x.user?.name,art:x.artwork?.['150x150']}));
+    say('Результаты из Audius'); render();
+  }catch(e){say('Поиск не ответил. Проверьте интернет или откройте YouTube Music.')}
+}
+$('online').onclick=searchOnline;
+$('ytm').onclick=()=>window.open('https://music.youtube.com/search?q='+encodeURIComponent($('q').value),'_blank');
+$('q').oninput=()=>{found=null;say('');render()};
+$('q').onkeydown=e=>{if(e.key==='Enter') searchOnline()};
+$('add').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  for(const f of e.target.files){
+    const t={id:'f-'+Date.now()+'-'+Math.random().toString(36).slice(2),name:f.name.replace(/\.[^.]+$/,''),file:f.name,blob:f};
+    tracks.push(t); await saveTrack(t);
+    if(view!=='all') lists[view].push(t.id);
+  }
+  e.target.value=''; found=null; $('q').value=''; saveLists(); render();
+};
+$('list').onchange=e=>{view=e.target.value;found=null;render()};
+$('newList').onclick=()=>{const n=prompt('Название плейлиста')?.trim();if(!n||n==='all')return;if(!Object.hasOwn(lists,n))lists[n]=[];view=n;found=null;saveLists();render()};
+$('delList').onclick=()=>{if(view!=='all'&&confirm('Удалить плейлист «'+view+'»?')){delete lists[view];view='all';saveLists();render()}};
+$('play').onclick=toggle; $('prev').onclick=()=>step(-1); $('next').onclick=()=>step(1);
+if('mediaSession' in navigator){
+  const m=navigator.mediaSession;
+  m.setActionHandler('play',()=>au.play()); m.setActionHandler('pause',()=>au.pause());
+  m.setActionHandler('previoustrack',()=>step(-1)); m.setActionHandler('nexttrack',()=>step(1));
+}
+
+(async()=>{
+  db=await openDB();
+  if(db) try{tracks=await req(store('tracks').getAll());lists=await req(store('kv').get('lists'))||{}}catch(e){}
+  render();
+})();
+</script>
+</body>
+</html>
